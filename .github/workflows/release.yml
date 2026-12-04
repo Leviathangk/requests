@@ -23,12 +23,14 @@ jobs:
         include:
           - name: linux-amd64
             runner: ubuntu-22.04
+            image: quay.io/pypa/manylinux2014_x86_64:latest
             goos: linux
             goarch: amd64
             filename: requests-go-amd64.so
             header: requests-go-amd64.h
           - name: linux-arm64
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux2014_aarch64:latest
             goos: linux
             goarch: arm64
             filename: requests-go-arm64.so
@@ -60,13 +62,70 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: ${{ matrix.goos != 'linux' }}
 
-      - name: Install Linux ARM64 compiler
-        if: matrix.goos == 'linux' && matrix.goarch == 'arm64'
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      # Keep Actions on the host; link and load the .so with glibc 2.17.
+      - name: Build and verify Linux shared library (glibc 2.17)
+        if: matrix.goos == 'linux'
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          OUTPUT: dist/${{ matrix.name }}/${{ matrix.filename }}
+        run: |
+          set -euo pipefail
+
+          docker run --rm -i \
+            --volume "${PWD}:/workspace" \
+            --volume "$(go env GOROOT):/usr/local/go:ro" \
+            --workdir /workspace \
+            --env GOOS --env GOARCH --env OUTPUT \
+            --env CGO_ENABLED=1 --env GOTOOLCHAIN=local \
+            "${{ matrix.image }}" bash -s <<'BUILD'
+          set -euo pipefail
+          export PATH="/usr/local/go/bin:${PATH}"
+          export CC=gcc
+          git config --global --add safe.directory /workspace
+          getconf GNU_LIBC_VERSION
+          go version
+
+          mkdir -p "$(dirname "${OUTPUT}")"
+          go build -trimpath -buildmode=c-shared -o "${OUTPUT}" ./libs_dist
+          test -s "${OUTPUT}"
+          test -s "${OUTPUT%.so}.h"
+
+          manylinux-interpreters ensure cp311-cp311
+          /opt/python/cp311-cp311/bin/python - "${OUTPUT}" <<'PY'
+          import ctypes
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          library = pathlib.Path(sys.argv[1]).resolve()
+          info = subprocess.check_output(
+              ["readelf", "--version-info", "--wide", str(library)], text=True
+          )
+          versions = set(re.findall(r"\bGLIBC_[\w.]+\b", info))
+          if not versions:
+              raise SystemExit("No GLIBC version requirements found; cannot verify compatibility")
+          for version in sorted(versions):
+              match = re.fullmatch(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", version)
+              if match is None or tuple(int(part or 0) for part in match.groups()) > (2, 17, 0):
+                  raise SystemExit(f"Unsupported GLIBC requirement: {version} (maximum: 2.17)")
+          print("GLIBC requirements:", ", ".join(sorted(versions)), flush=True)
+
+          # Load and call the C API using the same old glibc as the build.
+          lib = ctypes.CDLL(str(library))
+          lib.freeSession.argtypes = [ctypes.c_char_p]
+          lib.freeSession.restype = None
+          lib.freeSession(b"glibc-compatibility-check")
+          print("ctypes load and C API call passed on glibc 2.17", flush=True)
+          PY
+          BUILD
 
       - name: Build shared library
+        if: matrix.goos != 'linux'
         shell: bash
         env:
           GOOS: ${{ matrix.goos }}
@@ -77,9 +136,7 @@ jobs:
 
           mkdir -p dist/${{ matrix.name }}
 
-          if [[ "${GOOS}/${GOARCH}" == "linux/arm64" ]]; then
-            export CC=aarch64-linux-gnu-gcc
-          elif [[ "${GOOS}" == "darwin" ]]; then
+          if [[ "${GOOS}" == "darwin" ]]; then
             export CC=clang
           fi
 
